@@ -1,353 +1,369 @@
-# Multivariate GBM and Portfolio Tail-Risk Estimation
+# Portfolio Risk Assessment
 
-A Python notebook for constructing a user-defined stock portfolio, estimating historical return dependencies, simulating correlated asset-price paths with **Multivariate Geometric Brownian Motion (GBM)**, and examining portfolio downside risk. The notebook also experiments with **Importance Sampling** to estimate a low-probability portfolio-value event.
+**Multivariate Geometric Brownian Motion · Monte Carlo Simulation · Tail-Risk Estimation · Importance Sampling**
 
-> **Scope:** This is an educational Monte Carlo modelling project. It is not a price forecast or investment advice. The outputs depend on the selected tickers, the downloaded price history, and the model assumptions.
+A notebook-based portfolio risk study that downloads historical asset prices, estimates cross-asset dependence, simulates correlated future price paths with **multivariate Geometric Brownian Motion (GBM)**, and examines the resulting portfolio-value distribution. It also compares standard Monte Carlo with likelihood-ratio-weighted **importance sampling** for estimating a low-probability portfolio downside event.
 
-## Project overview
+> **Scope:** This repository documents the implementation and the results saved in the attached notebook. It is an educational/research simulation, not investment advice or a price forecast.
 
-The workflow starts with user-entered ticker symbols and share quantities. It downloads historical closing-price data through `yfinance`, estimates daily returns and their correlation matrix, and uses Cholesky decomposition to generate correlated Gaussian shocks. Those shocks drive multivariate GBM simulations for a 252-trading-day horizon.
+## Contents
+
+- [Project at a glance](#project-at-a-glance)
+- [Notebook example](#notebook-example)
+- [Workflow](#workflow)
+- [Mathematical formulation](#mathematical-formulation)
+- [Recorded results](#recorded-results)
+- [Visualizations](#visualizations)
+- [Run the notebook](#run-the-notebook)
+- [Implementation notes and limitations](#implementation-notes-and-limitations)
+
+## Project at a glance
+
+The notebook implements the following workflow:
+
+1. Accept asset tickers and the number of shares held for each asset.
+2. Download historical close-price data from Yahoo Finance using `yfinance`, starting on **2012-01-01**.
+3. Compute daily returns, per-asset means and volatilities, and the return-correlation matrix.
+4. Apply Cholesky decomposition to generate correlated Gaussian innovations.
+5. Simulate portfolio paths over **252 time points** using multivariate GBM (**251 forward daily updates** after the starting snapshot; **1,000 Monte Carlo paths** in the main experiment).
+6. Inspect terminal portfolio values, percentile bands, lower-tail values, and maximum drawdowns.
+7. Estimate a rare-event probability with standard Monte Carlo and importance sampling, then compare estimator variability.
+
+### Example portfolio in the saved run
+
+| Ticker | Shares |
+|:--|--:|
+| `AAPL` | 3 |
+| `GOOGL` | 2 |
+| `SPCX` | 1 |
+| `ANT` | 5 |
+| `NVDA` | 7 |
+
+The notebook validates each entered ticker with a one-day Yahoo Finance history lookup. Confirm that each symbol resolves to the intended instrument before using a different portfolio.
+
+## Notebook example
+
+The notebook's saved output reports a **simulation starting value of $3,419.16**. This value is calculated from the most recent downloaded prices (`last_prices = data.iloc[-1]`) and the share quantities; it is not the portfolio value at the beginning of the 2012 historical window.
+
+The main simulation uses:
+
+| Parameter | Value |
+|:--|--:|
+| Historical data start | 2012-01-01 |
+| Price points per path | 252 (including the starting snapshot) |
+| Forward daily updates | 251 |
+| Main Monte Carlo paths | 1,000 |
+| Visible paths in path plots | 100 |
+| Rare-event comparison | 100 independent trials per method |
+| Convergence experiment | 2,000 simulations |
+
+## Workflow
 
 ```mermaid
 flowchart TD
-    A[Enter ticker symbols and share quantities] --> B[Download historical prices with yfinance]
+    A[Input tickers and share quantities] --> B[Download historical prices with yfinance]
     B --> C[Compute daily returns]
-    C --> D[Estimate mean returns, volatility and correlation]
-    D --> E[Cholesky factorisation of correlation matrix]
-    E --> F[Generate correlated Gaussian shocks]
-    F --> G[Simulate asset paths with multivariate GBM]
-    G --> H[Aggregate asset paths into portfolio values]
-    H --> I[Distribution, percentiles and drawdowns]
-    H --> J[Lower-tail portfolio-value metrics]
-    H --> K[Define rare-event threshold]
-    K --> L[Compare Monte Carlo and Importance Sampling]
+    C --> D[Estimate means, volatilities, and correlations]
+    D --> E[Cholesky factorization: C = L Lᵀ]
+    E --> F[Generate independent Gaussian shocks Z]
+    F --> G[Correlate shocks: ε = LZ]
+    G --> H[Simulate asset prices with multivariate GBM]
+    H --> I[Aggregate assets into portfolio paths]
+    I --> J[Terminal-value distribution, quantiles, and drawdowns]
+    I --> K[Define rare-event threshold K]
+    K --> L[Shift Gaussian sampling distribution]
+    L --> M[Apply likelihood-ratio weights]
+    M --> N[Compare importance sampling with standard Monte Carlo]
 ```
 
-## Features
+## Mathematical formulation
 
-- Accepts a custom portfolio as ticker / quantity pairs.
-- Retrieves historical price series using `yfinance`.
-- Computes daily percentage returns, mean returns, volatilities, and a correlation matrix.
-- Uses Cholesky decomposition to introduce cross-asset dependence into Gaussian innovations.
-- Simulates 1,000 portfolio trajectories over 252 daily time steps by default.
-- Visualises sample simulated paths, terminal-value distributions, percentile bands, and maximum drawdowns.
-- Calculates the fifth-percentile terminal portfolio value and the average terminal value in the worst five percent of simulations.
-- Implements a likelihood-ratio Importance Sampling experiment for a rare event of the form `V_end < K`.
+### 1. Returns and dependence
 
-## Mathematical framework
-
-### 1. Daily returns and dependence
-
-For asset \(i\), the notebook calculates simple daily returns:
+For asset \(i\), the notebook calculates simple daily returns from close prices:
 
 $$
-r_{i,t} = \frac{S_{i,t}}{S_{i,t-1}} - 1.
+r_{i,t} = \frac{S_{i,t}}{S_{i,t-1}} - 1
 $$
 
-The historical sample mean and standard deviation of each return series are used as the GBM drift and volatility inputs:
+The sample mean and standard deviation of these returns are used as the asset drift input and volatility estimate:
 
 $$
-\mu_i = \operatorname{mean}(r_i), \qquad
-\sigma_i = \operatorname{std}(r_i).
+\mu_i = \operatorname{mean}(r_{i,t}), \qquad
+\sigma_i = \operatorname{std}(r_{i,t})
 $$
 
-The sample correlation matrix of the daily returns is denoted by \(\mathbf{C}\). Its Cholesky factor \(\mathbf{L}\) satisfies:
+Let \(\mathbf{C}\) be the correlation matrix of the daily return series. Cholesky decomposition gives:
 
 $$
-\mathbf{C} = \mathbf{L}\mathbf{L}^{\mathsf T}.
+\mathbf{C} = \mathbf{L}\mathbf{L}^{\mathsf T}
 $$
 
-At each time step, independent standard-normal shocks are transformed into correlated shocks:
+Independent standard-normal shocks are transformed into correlated shocks by:
 
 $$
-\mathbf{Z}_t \sim \mathcal{N}(\mathbf{0},\mathbf{I}),
-\qquad
-\boldsymbol{\varepsilon}_t = \mathbf{L}\mathbf{Z}_t.
+\mathbf{Z}_t \sim \mathcal{N}(\mathbf{0},\mathbf{I}), \qquad
+\boldsymbol{\varepsilon}_t = \mathbf{L}\mathbf{Z}_t
 $$
 
 ### 2. Multivariate Geometric Brownian Motion
 
-The continuous-time single-asset GBM model is:
+The continuous-time GBM model is:
 
 $$
-dS_t = \mu S_t\,dt + \sigma S_t\,dW_t.
+dS_t = \mu S_t\,dt + \sigma S_t\,dW_t
 $$
 
-The notebook uses the corresponding discrete-time update for each asset:
+The notebook's discrete-time update for asset \(i\) is:
 
 $$
 S_{i,t+1} = S_{i,t}\exp\!\left[
 \left(\mu_i - \frac{1}{2}\sigma_i^2\right)\Delta t
 + \sigma_i\sqrt{\Delta t}\,\varepsilon_{i,t}
-\right].
+\right]
 $$
 
-Here, \(\Delta t=1\) represents one trading-day step in the notebook. The Cholesky-transformed shock \(\varepsilon_{i,t}\) couples asset movements according to the estimated historical correlation matrix.
+The implementation sets \(\Delta t=1\) for daily steps and uses the Cholesky-correlated innovations to preserve the estimated cross-asset dependence.
 
 ### 3. Portfolio valuation
 
-For share quantities \(q_i\) and simulated asset prices \(S_{i,t}\), portfolio value at time \(t\) is:
+For share quantities \(q_i\), simulated portfolio value at time \(t\) is:
 
 $$
-V_t = \sum_{i=1}^{n} q_i S_{i,t}.
+V_t = \sum_{i=1}^{A} q_i S_{i,t}
 $$
 
-The simulation produces an empirical distribution of terminal portfolio values \(V_T\), rather than a single projected value.
+where \(A\) is the number of assets. The simulation produces a distribution of terminal portfolio values \(V_T\), rather than a single deterministic outcome.
 
-### 4. Lower-tail portfolio-value measures
+### 4. Simulation interval and lower-tail metrics
 
-The notebook labels the fifth percentile of terminal portfolio values as `VaR_5` and the mean of values at or below that threshold as `CVaR_5`:
-
-$$
-Q_{0.05}(V_T) = \operatorname{Percentile}_{5}(V_T),
-$$
+The notebook plots the median path and the pointwise 2.5th and 97.5th percentiles across simulated paths:
 
 $$
-\operatorname{LowerTailMean}_{5\%}
-= \mathbb{E}\left[V_T\mid V_T\leq Q_{0.05}(V_T)\right].
+\left[Q_{0.025}(V_t),\; Q_{0.975}(V_t)\right]
 $$
 
-**Terminology note:** these calculations are lower-tail *portfolio-value* statistics. They are not conventional loss-based VaR / CVaR unless a loss variable is defined first (for example, \(L=V_0-V_T\)) and the appropriate upper tail of \(L\) is analysed.
+Its 5% lower-tail calculations are defined on **terminal portfolio values**:
+
+$$
+q_{0.05} = Q_{0.05}(V_T)
+$$
+
+$$
+\text{Lower-tail mean}_{0.05}
+= \mathbb{E}\!\left[V_T\mid V_T \le q_{0.05}\right]
+$$
+
+The notebook labels these values `VaR (5%)` and `CVaR (5%)`. Because the calculations use portfolio value rather than a separately defined loss variable, they should be read as a **5th-percentile terminal value** and a **mean terminal value in the worst 5%**, respectively—not as conventional loss-denominated VaR/CVaR.
 
 ### 5. Maximum drawdown
 
-For each simulated portfolio path, the running peak and drawdown are:
+For each simulated path, the drawdown at time \(t\) is measured against its running peak:
 
 $$
-P_t = \max_{0\leq s\leq t} V_s,
-\qquad
-D_t = \frac{V_t}{P_t}-1.
+DD_t = \frac{V_t}{\max_{0\le u\le t} V_u} - 1
 $$
 
-The path's maximum drawdown is the most negative drawdown over the simulation horizon:
+The path's maximum drawdown is the most negative drawdown over the horizon:
 
 $$
-\operatorname{MDD} = \min_t D_t.
+MDD = \min_t DD_t
 $$
 
-### 6. Importance Sampling for a rare event
+### 6. Rare-event probability and importance sampling
 
-For a threshold \(K\), the target event is \(V_T<K\). Standard Monte Carlo estimates its probability using an indicator:
+For a low terminal-value threshold \(K\), standard Monte Carlo estimates:
 
 $$
 \widehat{p}_{\mathrm{MC}}
-= \frac{1}{N}\sum_{j=1}^{N}
-\mathbb{I}\!\left(V_T^{(j)}<K\right).
+= \frac{1}{N}\sum_{k=1}^{N}
+\mathbb{I}\!\left(V_T^{(k)} < K\right)
 $$
 
-The notebook also samples Gaussian innovations from a shifted proposal distribution. If an independent standard-normal innovation is sampled under \(Q=\mathcal{N}(m,1)\), the likelihood ratio of the original density \(P=\mathcal{N}(0,1)\) to the shifted density is:
+Importance sampling draws Gaussian innovations from a shifted proposal distribution and corrects each sample with a likelihood ratio. For an independent standard-normal component sampled under \(\mathcal{N}(\delta,1)\), the likelihood ratio used by the notebook is:
 
 $$
-w(z)=\frac{p(z)}{q(z)}
-=\exp\!\left(-mz+\frac{m^2}{2}\right).
+w(z) = \frac{\phi(z;0,1)}{\phi(z;\delta,1)}
+= \exp\!\left(-\delta z + \frac{1}{2}\delta^2\right)
 $$
 
-The joint likelihood weight is the product over the asset and time dimensions. The weighted estimate is:
+The joint weight is the product across assets and time steps (computed as a sum in log space). The weighted estimator is:
 
 $$
 \widehat{p}_{\mathrm{IS}}
-=\frac{1}{N}\sum_{j=1}^{N}
-\mathbb{I}\!\left(V_{T,\mathrm{IS}}^{(j)}<K\right)w_j.
+= \frac{1}{N}\sum_{k=1}^{N}
+\mathbb{I}\!\left(V_{T,\mathrm{IS}}^{(k)} < K\right)
+\,w\!\left(\mathbf{Z}^{(k)}\right)
 $$
 
-The likelihood ratio corrects for sampling from the shifted distribution. In practice, the shift must be chosen carefully: an overly aggressive shift can make weights highly variable and destabilise a finite-sample estimate.
+The saved notebook uses a pilot 1st-percentile terminal-value threshold and a mild negative sampling shift (`bias_shift = -0.15`). The likelihood ratio compensates for sampling from the shifted distribution.
 
-## Visualisations
+## Recorded results
 
-The following images are extracted from the saved notebook outputs. They show the figures produced by that notebook run; they are not recomputed by this README.
+The following values are taken from the **saved notebook outputs**. They describe one run and are not guaranteed to repeat exactly when the notebook is re-executed.
+
+### Main 1,000-path simulation
+
+| Metric | Recorded value |
+|:--|--:|
+| Simulation starting portfolio value | **$3,419.16** |
+| Mean terminal portfolio value | $121,049.59 |
+| Median terminal portfolio value | $72,716.16 |
+| Standard deviation of terminal values | $160,058.22 |
+| Minimum terminal value | $5,359.84 |
+| Maximum terminal value | $1,803,971.65 |
+| 5th-percentile terminal value (`VaR_5` in notebook) | **$14,569.78** |
+| 95th-percentile terminal value | $366,911.72 |
+| Mean terminal value in the worst 5% (`CVaR_5` in notebook) | **$10,891.80** |
+
+The terminal-value histogram is strongly right-skewed in this recorded run. The large spread between the median, upper percentile, and maximum also illustrates the uncertainty produced by the GBM assumptions.
+
+### Historical daily-return correlation
+
+The saved correlation heatmap reports the largest pairwise correlation as **0.72 between GOOGL and NVDA**. Other notebook observations include correlations of **0.56** for SPCX–NVDA, **0.52** for SPCX–ANT, and **0.42** for AAPL–NVDA.
+
+### Rare-event comparison: 100-trial experiment
+
+The rare-event threshold is the 1st percentile of the standard Monte Carlo terminal values:
+
+$$
+K = \$8{,}372.71
+$$
+
+| Estimator statistic | Standard Monte Carlo | Importance Sampling |
+|:--|--:|--:|
+| Mean probability estimate | 0.007710 | 0.007857 |
+| Standard deviation across trials | 0.002775 | 0.002312 |
+| Coefficient of variation | 0.3600 | 0.2943 |
+
+The notebook reports a **1.44× variance-reduction factor** for this 100-trial comparison.
+
+### Rare-event convergence: 2,000-sample experiment
+
+A separate experiment uses 2,000 samples and fixed random seeds for the two methods:
+
+| Metric | Standard Monte Carlo | Importance Sampling |
+|:--|--:|--:|
+| Probability estimate | 0.006500 | 0.005301 |
+| Approximate 95% interval | [0.002977, 0.010023] | [0.002610, 0.007991] |
+
+Additional recorded values:
+
+- Variance-reduction factor: **1.71×**
+- Importance-sampling weight effective sample size: **1,954 / 2,000**
+- Event frequency under the importance-sampling proposal: **0.7500%**
+- Scaled Gaussian mean shift: approximately **−0.004234**
+
+The 1.44× and 1.71× values come from two different experiments in the notebook and should not be treated as competing estimates from the same run.
+
+## Visualizations
+
+All figures below are extracted from the notebook's saved outputs.
 
 ### Historical portfolio and estimated dependence
 
-**Historical portfolio value**
+![Historical portfolio value from the notebook](assets/historical_portfolio_value.png)
 
-![Historical portfolio value](assets/historical_portfolio_value.png)
+*Historical portfolio-value series assembled from the downloaded prices. See the implementation notes below for how missing historical prices are handled.*
 
-**Correlation matrix of daily returns**
+![Correlation heatmap of daily asset returns](assets/daily_return_correlation.png)
 
-![Daily return correlation heatmap](assets/daily_return_correlation_heatmap.png)
+### Simulated portfolio paths
 
-For the saved run, the heatmap shows the strongest displayed pairwise correlation between **GOOGL and NVDA (0.72)**, followed by **NVDA and SPCX (0.58)** and **ANT and SPCX (0.54)**. These are sample correlations from the selected tickers and downloaded date range, not fixed properties of the assets.
+![1,000-path Monte Carlo simulation with 100 paths displayed](assets/monte_carlo_paths.png)
 
-### Monte Carlo price paths
+![Historical portfolio series joined to 100 simulated future paths](assets/historical_and_simulated_paths.png)
 
-**100 example portfolio paths from the 1,000 simulated paths**
+![Median simulated portfolio value and pointwise 95 percent simulation band](assets/portfolio_value_interval.png)
 
-![Monte Carlo simulated paths](assets/monte_carlo_simulated_paths.png)
+### Terminal-value distribution and risk summaries
 
-**Historical series joined to simulated paths**
+![Histogram of simulated terminal portfolio values](assets/terminal_value_distribution.png)
 
-![Historical and simulated portfolio paths](assets/historical_and_simulated_paths.png)
+![Terminal portfolio-value histogram annotated with the notebook's VaR and CVaR calculations](assets/var_cvar_tail.png)
 
-### Terminal-value distribution and downside risk
+![Boxplot of simulated terminal portfolio values](assets/terminal_value_boxplot.png)
 
-**Distribution of simulated terminal portfolio values**
+![Distribution of maximum drawdowns across simulated paths](assets/maximum_drawdown_distribution.png)
 
-![Terminal portfolio value distribution](assets/terminal_portfolio_value_distribution.png)
+### Importance-sampling diagnostics
 
-**Pointwise 2.5th, 50th and 97.5th percentile band over time**
+![Cumulative rare-event probability estimates from standard Monte Carlo and importance sampling](assets/rare_event_convergence.png)
 
-![Pointwise percentile band](assets/pointwise_percentile_band.png)
+![Distribution of likelihood-ratio weights on a logarithmic frequency scale](assets/importance_sampling_weights.png)
 
-The shaded region is an empirical percentile band calculated independently at each time step. It should not be interpreted as a confidence interval for an estimated model parameter or as a simultaneous guarantee that an entire path will remain inside the band.
+## Run the notebook
 
-**Lower-tail terminal-value metrics**
-
-![Lower-tail value metrics](assets/lower_tail_value_metrics.png)
-
-**Terminal portfolio-value boxplot**
-
-![Terminal value boxplot](assets/terminal_value_boxplot.png)
-
-**Distribution of maximum drawdowns**
-
-![Maximum drawdown distribution](assets/maximum_drawdown_distribution.png)
-
-### Rare-event estimation
-
-**Running probability estimates: Standard Monte Carlo vs Importance Sampling**
-
-![Importance sampling convergence plot](assets/importance_sampling_convergence.png)
-
-This is the convergence figure saved in the notebook. Its Importance Sampling curve remains materially below the 1% reference line over the displayed 2,000 samples. It should therefore be treated as a diagnostic plot, not as evidence that the plotted Importance Sampling estimator converges faster or more accurately in this run. See the implementation notes below.
-
-## Configuration in the notebook
-
-| Parameter | Saved notebook setting |
-|---|---:|
-| Historical data start | `2012-01-01` |
-| Simulation horizon | `252` time steps |
-| Monte Carlo simulations | `1,000` |
-| Visible example paths | `100` |
-| Percentile band | `2.5th`, `50th`, `97.5th` |
-| Tail-value threshold | `5th percentile` |
-| Rare-event threshold | `1st percentile` of a standard Monte Carlo terminal-value sample |
-| Efficiency comparison | `10` independent trials for each estimator |
-| Convergence visualisation | `2,000` samples |
-
-### Saved-run output snapshot (provisional)
-
-The notebook contains the following printed values for its saved run:
-
-| Quantity | Saved output |
-|---|---:|
-| Initial portfolio value | `$3,382.78` |
-| Mean terminal portfolio value | `$83,659.89` |
-| Median terminal portfolio value | `$52,270.84` |
-| 5th-percentile terminal value | `$12,055.74` |
-| Mean terminal value in the worst 5% | `$9,230.49` |
-| Rare-event threshold (1st-percentile terminal value) | `$7,758.56` |
-| Standard Monte Carlo rare-event estimate (10-trial mean) | `0.012200` |
-| Importance Sampling estimate (10-trial mean) | `0.009979` |
-| Observed variance ratio (MC variance / IS variance) | `1.56×` |
-
-**These are notebook-recorded outputs, not validated performance claims.** They were generated before correcting the ticker/share ordering issue described below. Regenerate the simulations and figures after applying the alignment fix before citing these values in a report or resume. The observed `1.56×` ratio is based on the dispersion of 10 trial-level estimates and should not be described as a large improvement.
-
-## Setup and usage
-
-### Requirements
-
-- Python 3.9+
-- Jupyter Notebook or JupyterLab
-- Internet access for downloading market data through Yahoo Finance
-
-Install the notebook dependencies:
+### 1. Clone the repository
 
 ```bash
-pip install yfinance numpy pandas matplotlib seaborn jupyter
+git clone <your-repository-url>
+cd <your-repository-folder>
 ```
 
-### Run
+### 2. Create an environment and install dependencies
 
-1. Clone or download this repository.
-2. Open `Multivariate-GBM-and-Tail-Risk-Estimate.ipynb` in Jupyter.
-3. Run the cells from top to bottom.
-4. Enter each ticker and quantity when prompted, using the format:
+```bash
+python -m venv .venv
 
-   ```text
-   AAPL 3
-   GOOGL 2
-   done
-   ```
+# macOS / Linux
+source .venv/bin/activate
 
-5. Review the historical plots, correlation heatmap, simulated paths, terminal-value statistics, and rare-event experiment.
+# Windows PowerShell
+# .venv\Scripts\Activate.ps1
 
-The notebook retrieves fresh data when run, so output values and plots can change over time.
-
-## Important implementation notes before interpreting results
-
-The figures and printed values above are the outputs stored in the uploaded notebook. On inspection, the notebook has a few issues that should be corrected and the notebook rerun before using its numerical results as validated portfolio analytics.
-
-### 1. Align share quantities with the downloaded ticker columns
-
-The saved run enters tickers in this order:
-
-```text
-AAPL, GOOGL, SPCX, ANT, NVDA
+pip install -r requirements.txt
 ```
 
-But the downloaded `yfinance` DataFrame columns in the saved output are ordered:
+### 3. Launch Jupyter
 
-```text
-AAPL, ANT, GOOGL, NVDA, SPCX
+```bash
+jupyter lab notebooks/Portfolio_Risk_Assessment1.ipynb
 ```
 
-The notebook currently multiplies the downloaded columns by `shares` positionally. Because the orders differ, quantities can be applied to the wrong tickers in the historical valuation, initial portfolio value, and Monte Carlo aggregation.
+Run the notebook from top to bottom. When prompted, enter holdings one per line in the format `TICKER QUANTITY`, then enter `done` to finish. The notebook retrieves price history from Yahoo Finance, so an internet connection and valid Yahoo Finance symbols are required.
 
-After downloading `data`, align the assets and share quantities to the DataFrame columns before calculating returns or running simulations:
+### Dependencies
 
-```python
-shares_by_ticker = dict(zip(assets, shares))
-assets = list(data.columns)
-shares = np.array([shares_by_ticker[ticker] for ticker in assets], dtype=float)
-```
+The notebook imports:
 
-Then rerun all downstream cells. Keep `assets`, `shares`, `last_prices`, `mean_returns`, `volatilities`, and the rows of the correlation matrix in this same order.
+- `yfinance` — historical market data
+- `numpy` — numerical operations and Monte Carlo simulation
+- `pandas` — price and return time series
+- `matplotlib` — plots
+- `seaborn` — correlation heatmap
+- `jupyter` — notebook environment
 
-### 2. Use the same Importance Sampling shift in both experiments
+## Implementation notes and limitations
 
-The efficiency-comparison cell scales the shift as `bias_shift / sqrt(periods)`, whereas the convergence-plot cell applies `bias_shift` directly to every asset-time innovation. These are different proposal distributions. Use a consistent shift definition and likelihood-ratio calculation before comparing the two figures or drawing conclusions about convergence.
+- **Dynamic market data:** `yfinance` downloads current available history at execution time. The saved charts and numbers are a snapshot; later runs can differ as market data is updated.
+- **Price-adjustment setting:** the notebook calls `yf.download(...)["Close"]` without explicitly setting `auto_adjust`. The saved run includes a `yfinance` warning that the default for `auto_adjust` has changed. Set this argument explicitly when reproducible price-adjustment behavior is important.
+- **Missing historical prices:** the historical aggregate chart uses `data.fillna(0)` before multiplying prices by share quantities. This assigns zero contribution to assets for dates with missing prices and can distort the early portfolio history. Consider using a common valid date range or an explicit missing-data policy before interpreting the historical chart.
+- **Simulation starting value:** the variable named `initial_portfolio_value` is calculated from the latest row of downloaded prices. It is the simulation's starting valuation, not the portfolio value on 2012-01-01.
+- **Simulation interval:** the shaded 2.5th–97.5th percentile region is a pointwise central simulation band across paths. It is not a confidence interval for an estimated mean, nor a guarantee about future outcomes.
+- **VaR/CVaR naming:** the notebook applies the 5th percentile and lower-tail average to terminal portfolio values. Conventional loss-based VaR/CVaR require defining a loss variable first; the saved metrics are therefore described here as lower-tail terminal-value measures.
+- **Stochastic variability:** the main 1,000-path simulation and the 100-trial comparison do not set a fixed random seed. Re-execution can produce different estimates and plots. The separate 2,000-sample convergence experiment sets seeds (`42` for MC and `123` for IS).
+- **Model risk:** GBM assumes lognormal price evolution with parameters estimated from historical daily returns. It does not explicitly model jumps, changing volatility, changing correlations, market frictions, or parameter-estimation uncertainty.
+- **Rare-event benchmark:** the notebook compares two simulation estimators; it does not provide a closed-form ground-truth probability for the selected event.
 
-### 3. Interpret the saved risk labels carefully
-
-The code computes a fifth-percentile terminal portfolio value and the average of terminal values below that percentile. These are useful lower-tail value summaries, but conventional loss-based VaR / CVaR should be calculated from an explicitly defined loss variable.
-
-### 4. Treat the percentile band as pointwise
-
-The plotted 2.5th-to-97.5th percentile region is recalculated at each time step across simulated paths. It is a pointwise simulation envelope, not a formal confidence interval for the underlying model.
-
-### 5. Recheck markdown observations against the current run
-
-One notebook markdown cell contains correlation observations mentioning `MSFT`, although the saved heatmap uses `AAPL`, `ANT`, `GOOGL`, `NVDA`, and `SPCX`. Use the actual computed heatmap / DataFrame for any interpretation rather than relying on that stale text.
-
-## Assumptions and limitations
-
-- GBM uses constant per-asset drift and volatility estimated from historical daily returns.
-- Dependence is represented by a fixed historical correlation matrix and Gaussian innovations.
-- The model does not explicitly include jumps, changing volatility, changing correlations, market microstructure, transaction costs, or portfolio rebalancing.
-- Historical estimates may not represent future market behaviour.
-- Assets with incomplete historical coverage can reduce the number of usable return observations when rows with missing returns are dropped.
-- Importance Sampling performance depends on the proposal shift and the stability of likelihood weights.
-- Yahoo Finance data availability, ticker coverage, and historical values may change.
-
-## Technologies
-
-`Python` · `NumPy` · `Pandas` · `yfinance` · `Matplotlib` · `Seaborn`
-
-## Repository contents
+## Project structure
 
 ```text
 .
 ├── README.md
-├── Multivariate-GBM-and-Tail-Risk-Estimate.ipynb
+├── requirements.txt
+├── notebooks/
+│   └── Portfolio_Risk_Assessment1.ipynb
 └── assets/
     ├── historical_portfolio_value.png
-    ├── daily_return_correlation_heatmap.png
-    ├── monte_carlo_simulated_paths.png
+    ├── daily_return_correlation.png
+    ├── monte_carlo_paths.png
     ├── historical_and_simulated_paths.png
-    ├── terminal_portfolio_value_distribution.png
-    ├── pointwise_percentile_band.png
-    ├── lower_tail_value_metrics.png
+    ├── portfolio_value_interval.png
+    ├── terminal_value_distribution.png
+    ├── var_cvar_tail.png
     ├── terminal_value_boxplot.png
     ├── maximum_drawdown_distribution.png
-    └── importance_sampling_convergence.png
+    ├── rare_event_convergence.png
+    └── importance_sampling_weights.png
 ```
